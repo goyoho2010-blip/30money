@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import json
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 import core as radar
+import kr_market
 import recommend
 import us_market
 
@@ -29,7 +31,7 @@ BADGE_ICON = {
     recommend.SIGNAL_WAIT: "🟡",
 }
 
-st.set_page_config(page_title="수급 흔적 레이더 v3 (한국·미국 통합)", page_icon="🔎", layout="wide")
+st.set_page_config(page_title="수급 흔적 레이더 v3.1 (한국·미국 통합)", page_icon="🔎", layout="wide")
 
 
 def read_secret(name: str) -> str:
@@ -103,16 +105,39 @@ def load_us_profiles(tickers: tuple[str, ...]) -> dict:
     return us_market.fetch_us_profiles(list(tickers))
 
 
-st.title("🔎 수급 흔적 레이더 v3")
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_kr_yahoo_data(codes: tuple[str, ...]) -> tuple[pd.DataFrame, dict]:
+    """한국 대표 종목 일봉(Yahoo Finance 무료, KRX 키 없을 때 보완)을 30분 캐시한다."""
+    return kr_market.fetch_kr_history(list(codes) if codes else None)
+
+
+st.title("🔎 수급 흔적 레이더 v3.1")
 st.caption(
-    "한국(KRX)·미국(Yahoo Finance) 종목의 거래량·거래대금·주가 흐름에서 이상 징후 후보를 찾고, "
-    "상위 후보를 자동으로 골라 보여 줍니다. 실제 매수 주체나 매집 여부를 확정하는 기능은 아닙니다."
+    "한국·미국 거래량·거래대금 흐름에서 오늘 눈에 띄는 후보 Top 5를 자동으로 고릅니다. 투자 자문이 아닙니다."
 )
-st.info(
-    "**자료 시점 안내** · 한국은 KRX Open API 일별매매정보가 **전일 자료를 다음 영업일 오전 8시**에 공개되어 "
-    "**전일 정규장(15:30) 종가** 기준입니다. 미국은 **Yahoo Finance 무료 공개 데이터**의 **미국 정규장 종가** 기준이며, "
-    "미국 장이 열려 있는 동안에는 아직 마감되지 않은 당일 봉을 빼고 직전 마감일까지를 사용합니다.",
-    icon="🕗",
+st.caption("🕗 한국 전일 정규장(15:30) · 미국 정규장 종가 기준")
+with st.expander("🕗 자료 시점 안내 (자세히)", expanded=False):
+    st.markdown(
+        "- **한국(KRX)**: KRX Open API 일별매매정보는 **전일 자료를 다음 영업일 오전 8시**에 공개되어 "
+        "**전일 정규장(15:30) 종가** 기준입니다. 앱에 KRX 인증키가 없거나 업로드 파일이 없으면 "
+        "**Yahoo Finance 무료 공개 데이터**로 대표 50종목(코스피·코스닥)과 관심 종목만 스캔한 결과를 보여 주며, 이는 공식 KRX가 아닙니다.\n"
+        "- **미국**: **Yahoo Finance 무료 공개 데이터**의 **미국 정규장 종가** 기준이며, "
+        "미국 장이 열려 있는 동안에는 아직 마감되지 않은 당일 봉을 빼고 직전 마감일까지를 사용합니다."
+    )
+
+# 모바일 첫 화면을 아끼기 위한 최소한의 여백·제목 크기 조정(추천 표가 바로 들어오게)
+st.markdown(
+    """
+<style>
+  .block-container { padding-top: 4.2rem; padding-bottom: 2rem; }
+  h1 { font-size: 1.7rem !important; padding: 0 !important; line-height: 1.2 !important; }
+  @media (max-width: 640px) {
+    .block-container { padding-top: 3.9rem; padding-left: 0.9rem; padding-right: 0.9rem; }
+    h1 { font-size: 1.45rem !important; }
+  }
+</style>
+""",
+    unsafe_allow_html=True,
 )
 
 with st.sidebar:
@@ -124,7 +149,7 @@ with st.sidebar:
     source = st.radio(
         "한국 데이터 입력",
         ["시장 자동 조회", "CSV/XLSX 업로드"],
-        help="자동 조회는 한국거래소 KRX Open API의 승인된 인증키를 사용합니다. 미국 데이터는 인증키 없이 자동으로 불러옵니다.",
+        help="자동 조회는 KRX Open API 인증키가 있으면 한국 전 종목을, 없으면 Yahoo Finance 무료 공개 데이터로 대표 50종목을 스캔합니다. 미국 데이터는 인증키 없이 자동으로 불러옵니다.",
     )
     lookback = st.slider("차트·검색 기간(거래일)", 30, 90, 60, 5)
     volume_multiple = st.slider(
@@ -181,6 +206,7 @@ with st.sidebar:
         load_krx_data.clear()
         load_us_data.clear()
         load_us_profiles.clear()
+        load_kr_yahoo_data.clear()
         st.session_state.pop("krx_meta", None)
         st.rerun()
 
@@ -196,40 +222,12 @@ with st.sidebar:
             - **미국(Yahoo Finance)**: `yfinance`로 무료 공개 일봉(최근 약 3개월)을 받습니다. API 키가 필요 없고,
               공식 거래소 데이터가 아니므로 지연·누락이 있을 수 있습니다. 미국 정규장이 진행 중이면 아직 마감되지 않은
               당일 봉은 제외합니다. 투자 자문·수익 보장이 아닙니다.
+            - **한국 보완(Yahoo Finance)**: KRX 인증키·업로드 파일이 없을 때는 `yfinance`로 한국 대표 50종목(코스피 `.KS`·코스닥 `.KQ`)과
+              관심 종목 6자리 숫자 코드의 일봉을 받아 한국 Top 5를 채웁니다. 공식 KRX 데이터가 아니며 지연·누락이 있을 수 있습니다.
             """
         )
 
-st.subheader("관심 종목 (한국)")
 watchlist = load_watchlist()
-add_col1, add_col2, add_col3 = st.columns([2, 3, 1])
-with add_col1:
-    new_ticker = st.text_input("종목코드", placeholder="예: 020150, 0030R0", max_chars=6)
-with add_col2:
-    new_name = st.text_input("종목명(선택)", placeholder="예: 롯데에너지머티리얼즈")
-with add_col3:
-    st.write("")
-    st.write("")
-    if st.button("추가", use_container_width=True):
-        code = radar.normalize_ticker(new_ticker)
-        if code and code != "000000":
-            watchlist[code] = new_name.strip() or code
-            save_watchlist(watchlist)
-            st.success(f"{watchlist[code]}를 관심 종목에 추가했습니다.")
-            st.rerun()
-        else:
-            st.error("종목코드 6자리를 입력해 주세요. 숫자 또는 영문 6자리(예: 020150, 0030R0)입니다.")
-if watchlist:
-    remove = st.multiselect("관심 종목 삭제", [f"{code} · {name}" for code, name in watchlist.items()])
-    if remove and st.button("선택 종목 삭제"):
-        for label in remove:
-            watchlist.pop(label.split(" · ")[0], None)
-        save_watchlist(watchlist)
-        st.rerun()
-else:
-    st.caption(
-        "종목코드를 등록하면 가격·시가총액 조건 밖의 종목도 함께 추적합니다. "
-        "관심 종목은 이 프로그램 폴더의 watchlist.json에 저장됩니다(숫자·영문 6자리 코드 모두 지원)."
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -367,28 +365,35 @@ elif not kr_status_message and source == "시장 자동 조회" and api_key:
 
 
 # ---------------------------------------------------------------------------
-# 기준일 배지
+# 한국 Top 5 보완: KRX 키·업로드 파일이 없을 때 Yahoo Finance 대표 종목 스캔
 # ---------------------------------------------------------------------------
-if kr_ready:
-    if source == "시장 자동 조회":
-        st.info(f"📅 **{kr_meta['latest_day_badge']}**")
-        st.caption(
-            f"자료 공개 {kr_meta['published_at']} · 조회 {kr_meta['requested_at']} · "
-            f"정규장 종가 기준(애프터마켓 16~20시 제외) · 차트는 최근 {lookback}거래일"
+kr_fallback_ready = False
+kr_fallback_top = pd.DataFrame()
+kr_fallback_meta: dict = {}
+kr_fallback_error = ""
+
+if not kr_ready and source == "시장 자동 조회":
+    kr_watch_codes = tuple(kr_market.watchlist_codes(watchlist))
+    try:
+        with st.spinner("한국 대표 종목 데이터를 Yahoo Finance에서 불러오는 중입니다(최초 1회, 이후 30분 캐시)..."):
+            kr_yh_raw, kr_fallback_meta = load_kr_yahoo_data(kr_watch_codes)
+        kr_yh_data = kr_market.add_kr_signals(
+            kr_yh_raw, float(volume_multiple), float(min_value_eok) * 100_000_000
         )
-        if kr_meta.get("partial"):
-            st.warning(
-                "일부 시장·날짜 수집이 실패해 후보 목록이 불완전할 수 있습니다: "
-                + " / ".join(kr_meta["failures"][-5:])
-            )
-    else:
-        st.info(
-            f"📅 **기준일 {last_date:%Y-%m-%d}({radar.WEEKDAYS_KO[last_date.weekday()]}) 종가 · "
-            f"업로드 파일: {kr_meta.get('filename', '-')}**"
+        kr_yh_data["name"] = kr_yh_data.apply(
+            lambda row: watchlist.get(row["ticker"], row["name"]), axis=1
         )
-        st.caption("업로드 파일은 조회 시점의 자료입니다. 최신 여부는 파일을 만든 곳에서 확인해 주세요.")
-elif kr_status_message:
-    st.warning(kr_status_message)
+        kr_yh_data["naver_url"] = kr_yh_data["ticker"].map(radar.naver_finance_url)
+        kr_yh_data["dart_url"] = kr_yh_data["name"].map(radar.dart_search_url)
+        kr_yh_latest_date = kr_yh_data["date"].max()
+        kr_yh_latest = kr_yh_data[kr_yh_data["date"] == kr_yh_latest_date].copy()
+        kr_fallback_top = recommend.build_top_picks(
+            kr_yh_latest, n=5, market="KR", min_value=KR_PICK_MIN_VALUE
+        )
+        kr_fallback_ready = not kr_yh_latest.empty
+    except Exception as kr_yh_exc:
+        kr_fallback_error = str(kr_yh_exc)
+        kr_fallback_ready = False
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +439,90 @@ def render_pick_card(rank: int, row: pd.Series, market: str) -> None:
         st.markdown(links)
 
 
+SUMMARY_COLUMNS = ["종목", "시장", "종가", "등락", "수급점수", "배지", "거래량 배수", "20일선 이격"]
+
+
+def pick_summary_frame(kr_picks: pd.DataFrame | None, us_picks: pd.DataFrame | None) -> pd.DataFrame:
+    """한국 Top 5 + 미국 Top 5를 한 표로 합친 요약(모바일 한눈에 비교용)."""
+    rows: list[dict] = []
+    for market_label, picks in (("한국", kr_picks), ("미국", us_picks)):
+        if picks is None or picks.empty:
+            continue
+        for _, row in picks.iterrows():
+            close = pd.to_numeric(pd.Series([row.get("close")]), errors="coerce").iloc[0]
+            change = pd.to_numeric(pd.Series([row.get("change_pct")]), errors="coerce").iloc[0]
+            ratio = pd.to_numeric(pd.Series([row.get("volume_ratio")]), errors="coerce").iloc[0]
+            gap = pd.to_numeric(pd.Series([row.get("ma20_gap_pct")]), errors="coerce").iloc[0]
+            score = pd.to_numeric(pd.Series([row.get("score")]), errors="coerce").iloc[0]
+            badge = row.get("badge") or recommend.signal_badge(row)
+            icon = BADGE_ICON.get(badge, "⚪")
+            if market_label == "미국":
+                close_text = f"${close:,.2f}" if pd.notna(close) else "-"
+            else:
+                close_text = f"{close:,.0f}원" if pd.notna(close) else "-"
+            rows.append(
+                {
+                    "종목": str(row.get("name", row.get("ticker", ""))),
+                    "_ticker": str(row.get("ticker", "")),
+                    "시장": market_label,
+                    "종가": close_text,
+                    "등락": f"{change:+.2f}%" if pd.notna(change) else "-",
+                    "수급점수": f"{int(score)}/5" if pd.notna(score) else "-",
+                    "배지": f"{icon} {badge}",
+                    "거래량 배수": f"{ratio:.2f}배" if pd.notna(ratio) else "-",
+                    "20일선 이격": f"{gap:+.1f}%" if pd.notna(gap) else "-",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def pick_summary_html(frame: pd.DataFrame) -> str:
+    """요약 표를 모바일 폭(390px)에서도 한눈에 들어오는 작은 HTML 표로 그린다."""
+    if frame is None or frame.empty:
+        return ""
+    th_base = (
+        "padding:3px 2px;border-bottom:2px solid #94a3b8;font-weight:700;"
+        "font-size:0.60rem;color:#475569;vertical-align:bottom;line-height:1.15;white-space:nowrap"
+    )
+    headers = [
+        ("종목", "left", "25%"), ("시장", "center", "6%"), ("종가", "right", "13%"),
+        ("등락", "right", "10%"), ("수급<br>점수", "right", "6%"), ("배지", "left", "20%"),
+        ("거래량<br>배수", "right", "10%"), ("20일선<br>이격", "right", "10%"),
+    ]
+    colgroup = "<colgroup>" + "".join(f'<col style="width:{width}">' for _, _, width in headers) + "</colgroup>"
+    head_cells = "".join(
+        f'<th style="{th_base};text-align:{align}">{label}</th>' for label, align, _ in headers
+    )
+    body_rows: list[str] = []
+    prev_market = None
+    for _, row in frame.iterrows():
+        top_border = "border-top:2px solid #cbd5e1;" if (prev_market is not None and row["시장"] != prev_market) else ""
+        prev_market = row["시장"]
+        td_base = (
+            f"padding:3px 2px;border-bottom:1px solid #e2e8f0;font-size:0.64rem;"
+            f"line-height:1.2;vertical-align:middle;{top_border}"
+        )
+        cells = [
+            f'<td style="{td_base}text-align:left;font-weight:600">{html.escape(str(row["종목"]))}</td>',
+            f'<td style="{td_base}text-align:center;white-space:nowrap">{html.escape(str(row["시장"]))}</td>',
+            f'<td style="{td_base}text-align:right;white-space:nowrap">{html.escape(str(row["종가"]))}</td>',
+            f'<td style="{td_base}text-align:right;white-space:nowrap">{html.escape(str(row["등락"]))}</td>',
+            f'<td style="{td_base}text-align:right;white-space:nowrap">{html.escape(str(row["수급점수"]))}</td>',
+            f'<td style="{td_base}text-align:left">{html.escape(str(row["배지"]))}</td>',
+            f'<td style="{td_base}text-align:right;white-space:nowrap">{html.escape(str(row["거래량 배수"]))}</td>',
+            f'<td style="{td_base}text-align:right;white-space:nowrap">{html.escape(str(row["20일선 이격"]))}</td>',
+        ]
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        '<div style="overflow-x:auto;margin:0 0 4px 0">'
+        '<table style="width:100%;max-width:920px;border-collapse:collapse;table-layout:fixed;font-size:0.64rem;margin:0">'
+        f'{colgroup}'
+        f'<thead><tr>{head_cells}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        "</table></div>"
+    )
+
+
 RULES_MARKDOWN = f"""
 **수급 점수 (0~5점) — 한국·미국 공통 투명 기준**
 
@@ -442,7 +531,7 @@ RULES_MARKDOWN = f"""
 | 거래량 급증 | 당일 거래량 ≥ 직전 20거래일 평균 × **{volume_multiple:.1f}배** | 2점 |
 | 거래대금 기준 | 당일 거래대금 ≥ 한국 **{min_value_eok}억 원** / 미국 **${us_min_value_musd}M** | 1점 |
 | 20일 신고가 근접 | 종가가 직전 20거래일 최고가 대비 **−3% 이내**(신고가 경신 포함) | 1점 |
-| 종가 강세 | 미국: 당일 고가–저가 범위 상단 30% 안 마감(위치 ≥ 0.7) / 한국: 종가 ≥ 시가 | 1점 |
+| 종가 강세 | 미국·한국 Yahoo 보완 스캔: 당일 고가–저가 범위 상단 30% 안 마감(위치 ≥ 0.7) / 한국 KRX·업로드: 종가 ≥ 시가 | 1점 |
 
 **자동 추천 순위 점수** = 수급 점수 + 거래량 급증 폭(최대 +1) + 거래대금 급증 폭(최대 +1) + 종가 강세 위치(최대 +0.5)
 + 20일선 추세(20일선 위 +0.25, 5일선도 위면 +0.5) − 단기 과열 감점(5일 +15% 또는 20일선 대비 +20% 이상 −0.5, 5일 +25% 또는 20일선 대비 +30% 이상 −1)
@@ -454,7 +543,13 @@ RULES_MARKDOWN = f"""
 
 **자동 추천 후보 조건**: 당일 거래대금 한국 5억 원·미국 $5M 이상, 20일 평균 거래량이 계산되는 종목.
 한국은 리츠·스팩·우선주·거래정지·관리종목·ETF를 제외합니다(관심 종목은 포함). 미국 ETF는 그대로 포함됩니다.
+
+**한국 Yahoo 보완 스캔**(KRX 인증키·업로드 파일이 없을 때)은 상장주식수(회전율)를 제공하지 않아, 회전율 대신 **20일 신고가 근접(−3% 이내)**과 **종가 강세(종가 위치 ≥ 0.7)** 기준으로 점수를 매깁니다.
+KRX 인증키 또는 업로드 데이터가 있으면 기존 KRX 기준(회전율 1점·종가 ≥ 시가 1점)을 그대로 씁니다.
 """
+
+
+KR_FALLBACK_NOTE = "Yahoo Finance 무료 공개 데이터 · 대표 50종목 스캔 · 공식 KRX 아님"
 
 
 # ---------------------------------------------------------------------------
@@ -476,30 +571,98 @@ tab_top, tab_kr_radar, tab_kr_chart, tab_eod, tab_us_radar, tab_us_chart = st.ta
 # 1) 오늘의 자동 포착 Top 5 (한국·미국) — 기본 첫 탭
 # ===========================================================================
 with tab_top:
-    st.markdown("### ⭐ 오늘의 자동 포착 Top 5 (한국·미국)")
-    st.info(
-        "이 목록은 **투자 자문이나 수익 보장이 아닙니다.** 거래량·거래대금·가격 위치 같은 "
-        "정량 수급 지표로 오늘 눈에 띄는 후보를 자동 정렬한 참고 도구이며, "
-        "실제 매수·매도 판단과 결과의 책임은 사용자에게 있습니다.",
-        icon="⚠️",
-    )
+    kr_pick_top = kr_top if kr_ready else kr_fallback_top
+    summary_frame = pick_summary_frame(kr_pick_top, us_top if us_ready else None)
+    summary_html = pick_summary_html(summary_frame)
+
+    if summary_html:
+        st.markdown("**🇰🇷·🇺🇸 오늘의 자동 포착 Top 5 한눈에 보기**")
+        st.markdown(summary_html, unsafe_allow_html=True)
+    else:
+        st.markdown("**🇰🇷·🇺🇸 오늘의 자동 포착 Top 5 한눈에 보기**")
+        st.warning("지금 표시할 추천 후보가 없습니다. 아래 한국·미국 데이터 안내를 확인해 주세요.")
+
+    # 한국 기준일·출처·스캔 성공/실패 건수 (정직하게)
+    if kr_ready:
+        if source == "시장 자동 조회":
+            st.caption(
+                f"🇰🇷 {kr_meta.get('latest_day_badge', '')} · 조회 {kr_meta.get('requested_at', '-')} · "
+                f"실패 {len(kr_meta.get('failures', []))}건"
+            )
+        else:
+            st.caption(
+                f"🇰🇷 기준일 {last_date:%Y-%m-%d}({radar.WEEKDAYS_KO[last_date.weekday()]}) 종가 · "
+                f"업로드 파일 {kr_meta.get('filename', '-')} · 전체 {len(latest):,}종목"
+            )
+    elif kr_fallback_ready:
+        st.caption(
+            f"🇰🇷 {kr_fallback_meta.get('latest_day_badge', '')} · 조회 {kr_fallback_meta.get('requested_at', '-')} · "
+            f"수집 {kr_fallback_meta.get('tickers_ok', 0)}/{kr_fallback_meta.get('tickers_requested', 0)}종목"
+            f"(실패 {len(kr_fallback_meta.get('failures', []))}건)"
+        )
+        if kr_fallback_meta.get("trimmed_intraday"):
+            st.caption("한국 정규장이 아직 진행 중이라 마감되지 않은 당일 봉은 제외하고 직전 마감일 종가까지로 계산했습니다.")
+    elif kr_fallback_error:
+        st.caption(f"🇰🇷 한국 대표 종목 데이터를 불러오지 못했습니다: {kr_fallback_error}")
+    else:
+        st.caption("🇰🇷 한국 데이터 없음")
+
+    # 미국 기준일·출처·수집 성공/실패 건수
     if us_ready:
         st.caption(
             f"🇺🇸 {us_meta.get('latest_day_badge', '')} · 조회 {us_meta.get('requested_at', '-')} · "
             f"수집 {us_meta.get('tickers_ok', len(us_latest))}/{us_meta.get('tickers_requested', len(us_tickers))}종목"
+            f"(실패 {len(us_meta.get('failures', []))}건)"
         )
         if us_meta.get("trimmed_intraday"):
             st.caption("미국 정규장이 아직 진행 중이라 마감되지 않은 당일 봉은 제외하고 직전 마감일 종가까지로 계산했습니다.")
-    if kr_ready:
-        if source == "시장 자동 조회":
-            st.caption(f"🇰🇷 {kr_meta.get('latest_day_badge', '')} · 조회 {kr_meta.get('requested_at', '-')}")
-        else:
-            st.caption(
-                f"🇰🇷 기준일 {last_date:%Y-%m-%d}({radar.WEEKDAYS_KO[last_date.weekday()]}) 종가 · "
-                f"업로드 파일 {kr_meta.get('filename', '-')}"
-            )
+    else:
+        st.caption(f"🇺🇸 미국 데이터 없음: {us_error or '데이터 없음'}")
+
     with st.expander("추천 산식·배지 기준 보기", expanded=False):
         st.markdown(RULES_MARKDOWN)
+
+    st.subheader("🇰🇷 한국 Top 5")
+    if kr_ready:
+        if kr_top.empty:
+            st.info("유동성 기준을 통과한 한국 후보가 없습니다.")
+        else:
+            if source == "시장 자동 조회" and kr_meta.get("partial"):
+                st.warning(
+                    "일부 시장·날짜 수집이 실패해 목록이 불완전할 수 있습니다: "
+                    + " / ".join(kr_meta.get("failures", [])[-5:])
+                )
+            for _, row in kr_top.iterrows():
+                render_pick_card(int(row["rank"]), row, "KR")
+    elif kr_fallback_ready:
+        if kr_fallback_meta.get("partial"):
+            st.warning(
+                "일부 한국 종목 수집이 실패해 목록이 불완전할 수 있습니다: "
+                + " / ".join(kr_fallback_meta.get("failures", [])[-5:])
+            )
+        if kr_fallback_top.empty:
+            st.info("유동성 기준을 통과한 한국 후보가 없습니다.")
+        else:
+            for _, row in kr_fallback_top.iterrows():
+                render_pick_card(int(row["rank"]), row, "KR")
+        st.caption(
+            "🇰🇷 이 한국 Top 5는 **KRX 인증키 없이** Yahoo Finance 무료 공개 데이터로 대표 50종목(코스피·코스닥)과 관심 종목만 스캔한 결과입니다. "
+            "**공식 KRX 데이터가 아니며**, 상장주식수가 없어 회전율 대신 20일 신고가 근접·종가 위치 기준으로 점수를 매겼습니다. "
+            "사이드바에 **KRX API 인증키**를 넣으면 KRX 전 종목 기준으로 바뀝니다."
+        )
+    elif kr_fallback_error:
+        st.warning(f"한국 대표 종목(Yahoo Finance) 데이터를 불러오지 못했습니다: {kr_fallback_error}")
+        st.info(
+            "한국 Top 5를 표시하려면 **KRX Open API 인증키**(사이드바 입력 또는 Secrets의 `KRX_API_KEY`)를 넣거나 "
+            "사이드바에서 **CSV/XLSX 업로드**를 선택해 파일을 올려 주세요. 미국 Top 5는 지금 바로 동작합니다.",
+            icon="🇰🇷",
+        )
+    else:
+        st.info(
+            "한국 Top 5를 표시하려면 **KRX Open API 인증키**(사이드바 입력 또는 Secrets의 `KRX_API_KEY`)를 넣거나 "
+            "사이드바에서 **CSV/XLSX 업로드**를 선택해 파일을 올려 주세요. 미국 Top 5는 지금 바로 동작합니다.",
+            icon="🇰🇷",
+        )
 
     st.subheader("🇺🇸 미국 Top 5 (자동 · API 키 불필요)")
     if not us_ready:
@@ -515,23 +678,12 @@ with tab_top:
         for _, row in us_top.iterrows():
             render_pick_card(int(row["rank"]), row, "US")
 
-    st.subheader("🇰🇷 한국 Top 5")
-    if not kr_ready:
-        st.info(
-            "한국 Top 5를 표시하려면 **KRX Open API 인증키**(사이드바 입력 또는 Secrets의 `KRX_API_KEY`)를 넣거나 "
-            "사이드바에서 **CSV/XLSX 업로드**를 선택해 파일을 올려 주세요. 미국 Top 5는 지금 바로 동작합니다.",
-            icon="🇰🇷",
-        )
-    elif kr_top.empty:
-        st.info("유동성 기준을 통과한 한국 후보가 없습니다.")
-    else:
-        if source == "시장 자동 조회" and kr_meta.get("partial"):
-            st.warning(
-                "일부 시장·날짜 수집이 실패해 목록이 불완전할 수 있습니다: "
-                + " / ".join(kr_meta.get("failures", [])[-5:])
-            )
-        for _, row in kr_top.iterrows():
-            render_pick_card(int(row["rank"]), row, "KR")
+    st.info(
+        "이 목록은 **투자 자문이나 수익 보장이 아닙니다.** 거래량·거래대금·가격 위치 같은 "
+        "정량 수급 지표로 오늘 눈에 띄는 후보를 자동 정렬한 참고 도구이며, "
+        "실제 매수·매도 판단과 결과의 책임은 사용자에게 있습니다.",
+        icon="⚠️",
+    )
 
 
 # ===========================================================================
@@ -1237,10 +1389,45 @@ with tab_us_chart:
             )
 
 
+# ===========================================================================
+# 관심 종목 (한국) 관리 — 첫 화면을 가리지 않도록 접힘 구역으로 아래에 둔다
+# ===========================================================================
+with st.expander("⭐ 관심 종목 (한국) 관리", expanded=False):
+    st.caption(
+        "종목코드를 등록하면 가격·시가총액 조건 밖의 종목도 함께 추적합니다. "
+        "관심 종목은 watchlist.json에 저장되며(숫자·영문 6자리 코드 모두 지원), "
+        "KRX 인증키가 없을 때는 6자리 숫자 코드도 한국 Top 5 유니버스에 함께 포함됩니다."
+    )
+    add_col1, add_col2, add_col3 = st.columns([2, 3, 1])
+    with add_col1:
+        new_ticker = st.text_input("종목코드", placeholder="예: 020150, 0030R0", max_chars=6)
+    with add_col2:
+        new_name = st.text_input("종목명(선택)", placeholder="예: 롯데에너지머티리얼즈")
+    with add_col3:
+        st.write("")
+        st.write("")
+        if st.button("추가", use_container_width=True):
+            code = radar.normalize_ticker(new_ticker)
+            if code and code != "000000":
+                watchlist[code] = new_name.strip() or code
+                save_watchlist(watchlist)
+                st.success(f"{watchlist[code]}를 관심 종목에 추가했습니다.")
+                st.rerun()
+            else:
+                st.error("종목코드 6자리를 입력해 주세요. 숫자 또는 영문 6자리(예: 020150, 0030R0)입니다.")
+    if watchlist:
+        remove = st.multiselect("관심 종목 삭제", [f"{code} · {name}" for code, name in watchlist.items()])
+        if remove and st.button("선택 종목 삭제"):
+            for label in remove:
+                watchlist.pop(label.split(" · ")[0], None)
+            save_watchlist(watchlist)
+            st.rerun()
+
+
 st.divider()
 st.caption(
     "**출처: 한국거래소(KRX) 통계정보 · Yahoo Finance (yfinance)** · KRX Open API 일별매매정보(KOSPI·KOSDAQ) · "
-    "미국 일봉은 Yahoo Finance 무료 공개 데이터"
+    "미국 일봉·한국 보완 스캔(대표 50종목)은 Yahoo Finance 무료 공개 데이터(공식 KRX 아님)"
 )
 st.caption(
     "비상업 목적 개인 사용 · 제3자 제공 및 재배포 금지 · 투자 판단의 최종 책임은 사용자에게 있습니다. "
